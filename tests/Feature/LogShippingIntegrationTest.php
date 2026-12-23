@@ -150,7 +150,7 @@ class LogShippingIntegrationTest extends TestCase
 
         Log::error('Broken context object', ['thing' => $broken]);
 
-        Queue::assertNotPushed(ShipLogJob::class);
+        Queue::assertPushed(ShipLogJob::class, fn ($job) => str_starts_with($this->getJobPayload($job)['context']['thing'], '[OBJECT:'));
     }
 
     #[Test]

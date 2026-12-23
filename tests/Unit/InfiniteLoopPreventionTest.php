@@ -6,6 +6,8 @@ use AdminIntelligence\LogShipper\Jobs\ShipLogJob;
 use AdminIntelligence\LogShipper\Logging\LogShipperHandler;
 use AdminIntelligence\LogShipper\Tests\TestCase;
 use DateTimeImmutable;
+use Illuminate\Contracts\Queue\Job;
+use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Support\Facades\Queue;
 use Monolog\Level;
 use Monolog\LogRecord;
@@ -20,13 +22,13 @@ class InfiniteLoopPreventionTest extends TestCase
     }
 
     #[Test]
-    public function it_ignores_logs_with_log_shipper_failure_context()
+    public function it_ships_logs_with_a_log_shipper_failure_context_key()
     {
         config(['log-shipper.enabled' => true]);
 
         $handler = new LogShipperHandler(Level::Error);
 
-        // Create a log record that mimics a failure log from ShipLogJob
+        // Context keys can come from user input
         $record = new LogRecord(
             datetime: new DateTimeImmutable,
             channel: 'test-channel',
@@ -38,24 +40,27 @@ class InfiniteLoopPreventionTest extends TestCase
 
         $handler->handle($record);
 
-        // Should NOT push a new job
-        Queue::assertNotPushed(ShipLogJob::class);
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]
-    public function it_ignores_logs_generated_by_ship_log_job_failure()
+    public function it_ignores_expired_job_exceptions_of_the_package()
     {
         config(['log-shipper.enabled' => true]);
 
         $handler = new LogShipperHandler(Level::Error);
 
-        // Create a log record that mimics a Laravel job failure log
+        // What the queue worker reports for a job that ran out of attempts: no job code in the trace
+        $job = \Mockery::mock(Job::class);
+        $job->shouldReceive('resolveName')->andReturn(ShipLogJob::class);
+        $exception = MaxAttemptsExceededException::forJob($job);
+
         $record = new LogRecord(
             datetime: new DateTimeImmutable,
             channel: 'test-channel',
             level: Level::Error,
-            message: 'AdminIntelligence\LogShipper\Jobs\ShipLogJob has been attempted too many times.',
-            context: [],
+            message: $exception->getMessage(),
+            context: ['exception' => $exception],
             extra: [],
         );
 
@@ -63,24 +68,6 @@ class InfiniteLoopPreventionTest extends TestCase
 
         // Should NOT push a new job
         Queue::assertNotPushed(ShipLogJob::class);
-    }
-
-    #[Test]
-    public function it_ignores_logs_with_exception_trace_from_ship_log_job()
-    {
-        config(['log-shipper.enabled' => true]);
-
-        $handler = new LogShipperHandler(Level::Error);
-
-        $exception = new \Exception('Connection refused');
-        // We can't easily mock the trace, but we can check if the logic holds for the message check above.
-        // For the trace check, we'd need to actually throw from the job, which is harder to unit test here without integration.
-        // So we'll rely on the message check test and the code review.
-
-        // However, we can manually construct a context with an exception that might trigger it if we could mock getTraceAsString,
-        // but getTraceAsString is final.
-
-        $this->assertTrue(true);
     }
 
     #[Test]

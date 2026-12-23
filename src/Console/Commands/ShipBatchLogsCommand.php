@@ -20,8 +20,9 @@ class ShipBatchLogsCommand extends Command
             return;
         }
 
-        // The log server accepts at most 100 entries per batch
-        $size = min((int) config('log-shipper.batch.size', 100), 100);
+        // The log server accepts at most 100 entries per batch; 0 or less would never empty the buffer
+        $size = (int) config('log-shipper.batch.size', ShipBatchJob::MAX_LOGS);
+        $size = $size < 1 ? ShipBatchJob::MAX_LOGS : min($size, ShipBatchJob::MAX_LOGS);
 
         try {
             /** @var LogBufferInterface $buffer */
@@ -44,14 +45,17 @@ class ShipBatchLogsCommand extends Command
                 break;
             }
 
-            $this->dispatchBatch($batch);
-            $batchesProcessed++;
+            $batchesProcessed += $this->dispatchBatch($batch);
         }
 
         $this->info("Processed {$batchesProcessed} batches.");
     }
 
-    protected function dispatchBatch(array $batch): void
+    /**
+     * Dispatch the logs in as many jobs as the server limits need. They are no longer in the buffer,
+     * so a failing dispatch must not stop the others.
+     */
+    protected function dispatchBatch(array $logs): int
     {
         $connection = config('log-shipper.queue_connection', 'default');
         $queue = config('log-shipper.queue_name', 'default');
@@ -60,8 +64,28 @@ class ShipBatchLogsCommand extends Command
             $connection = config('queue.default');
         }
 
-        ShipBatchJob::dispatch($batch)
-            ->onConnection($connection)
-            ->onQueue($queue);
+        $error = null;
+        $batches = ShipBatchJob::split($logs);
+
+        foreach ($batches as $batch) {
+            try {
+                ShipBatchJob::dispatch($batch)
+                    ->onConnection($connection)
+                    ->onQueue($queue);
+            } catch (\Throwable $e) {
+                $error = $e;
+
+                // On a sync queue the job's own failed() already kept the logs
+                if (config("queue.connections.{$connection}.driver") !== 'sync') {
+                    (new ShipBatchJob($batch))->failed($e);
+                }
+            }
+        }
+
+        if ($error !== null) {
+            throw $error;
+        }
+
+        return count($batches);
     }
 }

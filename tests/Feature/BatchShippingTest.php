@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AdminIntelligence\LogShipper\Tests\Feature;
 
 use AdminIntelligence\LogShipper\Jobs\ShipBatchJob;
+use AdminIntelligence\LogShipper\Jobs\ShipLogJob;
 use AdminIntelligence\LogShipper\Logging\CreateCustomLogger;
 use AdminIntelligence\LogShipper\Tests\TestCase;
 use Illuminate\Support\Facades\Cache;
@@ -140,5 +141,78 @@ class BatchShippingTest extends TestCase
         Queue::assertPushed(ShipBatchJob::class, function (ShipBatchJob $job) {
             return count((new \ReflectionClass($job))->getProperty('batch')->getValue($job)) <= 100;
         });
+    }
+
+    protected function shipBuffer(array $logs, mixed $size): array
+    {
+        Config::set('log-shipper.batch.driver', 'cache');
+        Config::set('log-shipper.batch.connection', 'array');
+        Config::set('log-shipper.batch.size', $size);
+        Queue::fake();
+        Cache::store('array')->put('test_buffer', $logs);
+
+        $this->artisan('log-shipper:ship-batch')->assertExitCode(0);
+
+        return Queue::pushed(ShipBatchJob::class)
+            ->map(fn ($job) => (new \ReflectionProperty($job, 'batch'))->getValue($job))
+            ->all();
+    }
+
+    public function test_batches_stay_under_the_server_limits_without_loss_or_duplicates()
+    {
+        // 30 logs of about 1 MB (umlauts take 6 bytes in the request) and 170 small ones
+        $logs = [];
+        for ($i = 0; $i < 200; $i++) {
+            $logs[] = ['message' => "log {$i}", 'context' => ['x' => $i < 30 ? str_repeat('ä', 170000) : 'small']];
+        }
+
+        foreach ([100, 100000, 0, -5, 'abc'] as $size) {
+            $batches = $this->shipBuffer($logs, $size);
+
+            foreach ($batches as $batch) {
+                $this->assertLessThanOrEqual(100, count($batch));
+                $this->assertLessThan(5000000, strlen(json_encode($batch)));
+            }
+            $this->assertSame(array_column($logs, 'message'), array_column(array_merge(...$batches), 'message'));
+        }
+    }
+
+    public function test_a_failing_dispatch_keeps_every_popped_log()
+    {
+        Config::set('log-shipper.batch.driver', 'cache');
+        Config::set('log-shipper.batch.connection', 'array');
+        Config::set('log-shipper.fallback_channel', 'single');
+        Config::set('queue.connections.missing', ['driver' => 'does-not-exist']);
+        Config::set('log-shipper.queue_connection', 'missing');
+        Cache::store('array')->put('test_buffer', [
+            ['message' => 'a', 'level' => 'error', 'context' => ['x' => str_repeat('a', 3000000)]],
+            ['message' => 'b', 'level' => 'error', 'context' => ['x' => str_repeat('b', 3000000)]],
+        ]);
+        $kept = [];
+        Log::shouldReceive('channel')->with('single')->andReturnSelf();
+        Log::shouldReceive('log')->twice()->with('error', Mockery::on(function ($message) use (&$kept) {
+            $kept[] = $message;
+
+            return true;
+        }), Mockery::any());
+
+        try {
+            $this->artisan('log-shipper:ship-batch')->run();
+            $this->fail('Expected the queue error');
+        } catch (\InvalidArgumentException) {
+        }
+
+        $this->assertSame(['a', 'b'], array_values(array_unique($kept)));
+    }
+
+    public function test_one_log_is_never_larger_than_a_request()
+    {
+        Config::set('log-shipper.batch.enabled', false);
+        Config::set('log-shipper.max_payload_size', 50000000);
+        Queue::fake();
+
+        Log::error('big', array_fill(0, 8, str_repeat('ä', 250000)));
+
+        Queue::assertPushed(ShipLogJob::class, fn ($job) => strlen(json_encode((new \ReflectionProperty($job, 'payload'))->getValue($job))) < 5000000);
     }
 }

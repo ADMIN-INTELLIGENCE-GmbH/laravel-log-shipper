@@ -24,7 +24,7 @@ class RecursiveLogDetectionTest extends TestCase
     }
 
     #[Test]
-    public function blocks_logs_mentioning_ship_log_job_class_in_message()
+    public function ships_logs_mentioning_ship_log_job_class_in_message()
     {
         $handler = new LogShipperHandler(Level::Error);
 
@@ -39,8 +39,8 @@ class RecursiveLogDetectionTest extends TestCase
 
         $handler->handle($record);
 
-        // Should not dispatch to prevent infinite loop
-        Queue::assertNothingPushed();
+        // Message and context can hold user input, so they decide nothing
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]
@@ -121,7 +121,7 @@ class RecursiveLogDetectionTest extends TestCase
     }
 
     #[Test]
-    public function warning_logs_go_through_recursion_check()
+    public function ships_warning_logs_mentioning_the_job_class()
     {
         $handler = new LogShipperHandler(Level::Warning);
 
@@ -136,12 +136,12 @@ class RecursiveLogDetectionTest extends TestCase
 
         $handler->handle($record);
 
-        // Should be blocked by recursion detection
-        Queue::assertNothingPushed();
+        // Message and context can hold user input, so they decide nothing
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]
-    public function error_logs_go_through_recursion_check()
+    public function ships_error_logs_mentioning_the_job_class()
     {
         $handler = new LogShipperHandler(Level::Error);
 
@@ -156,8 +156,8 @@ class RecursiveLogDetectionTest extends TestCase
 
         $handler->handle($record);
 
-        // Should be blocked
-        Queue::assertNothingPushed();
+        // Message and context can hold user input, so they decide nothing
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]
@@ -181,7 +181,7 @@ class RecursiveLogDetectionTest extends TestCase
     }
 
     #[Test]
-    public function blocks_logs_with_log_shipper_failure_context_flag()
+    public function ships_logs_with_log_shipper_failure_context_key()
     {
         $handler = new LogShipperHandler(Level::Error);
 
@@ -196,8 +196,8 @@ class RecursiveLogDetectionTest extends TestCase
 
         $handler->handle($record);
 
-        // Should not dispatch to prevent infinite loop
-        Queue::assertNothingPushed();
+        // Message and context can hold user input, so they decide nothing
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]
@@ -224,13 +224,13 @@ class RecursiveLogDetectionTest extends TestCase
     }
 
     #[Test]
-    public function blocks_logs_mentioning_ship_batch_job_in_message()
+    public function ships_exceptions_mentioning_ship_batch_job_in_message()
     {
         $handler = new LogShipperHandler(Level::Error);
 
         $handler->handle($this->recordWithException('Job failed: ' . ShipBatchJob::class));
 
-        Queue::assertNothingPushed();
+        Queue::assertPushed(ShipLogJob::class);
     }
 
     #[Test]

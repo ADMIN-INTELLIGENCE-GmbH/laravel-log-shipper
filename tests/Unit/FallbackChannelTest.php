@@ -40,23 +40,12 @@ class FallbackChannelTest extends TestCase
     }
 
     #[Test]
-    public function fallback_channel_infinite_loop_protection_exists_in_code()
+    public function log_shipper_is_never_used_as_its_own_fallback()
     {
-        // This test verifies the protection exists by checking the actual code
-        // We can't test dispatch failure with Queue::fake() since it prevents errors
-
         Config::set('log-shipper.fallback_channel', 'log_shipper');
+        Log::shouldReceive('channel')->never();
 
-        $handler = new LogShipperHandler(Level::Error);
-        $reflection = new \ReflectionClass($handler);
-        $method = $reflection->getMethod('write');
-        $method->setAccessible(true);
-
-        // Read the method source to verify protection exists
-        $source = file_get_contents($reflection->getFileName());
-
-        // Verify the code contains the protection check
-        $this->assertStringContainsString('&& $fallbackChannel !== \'log_shipper\'', $source);
+        (new ShipLogJob(['level' => 'error', 'message' => 'Test']))->failed(new \Exception('Network error'));
     }
 
     #[Test]

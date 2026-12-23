@@ -10,7 +10,12 @@ use AdminIntelligence\LogShipper\Buffer\RedisBuffer;
 use AdminIntelligence\LogShipper\Console\Commands\ShipBatchLogsCommand;
 use AdminIntelligence\LogShipper\Console\Commands\ShipStatusCommand;
 use AdminIntelligence\LogShipper\Console\Commands\TestStatusCommand;
+use AdminIntelligence\LogShipper\Logging\LogShipperHandler;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\Events\ConnectionEstablished;
+use Illuminate\Queue\Events\JobAttempted;
+use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
 
@@ -38,6 +43,11 @@ class LogShipperServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        // Logs written while one of the package's own jobs runs or fails are not shipped (no loop)
+        Event::listen(JobProcessing::class, fn (JobProcessing $event) => LogShipperHandler::ownJobRunning(LogShipperHandler::isOwnJob($event->job)));
+        Event::listen(JobAttempted::class, fn () => LogShipperHandler::ownJobRunning(false));
+        Event::listen(ConnectionEstablished::class, fn (ConnectionEstablished $event) => LogShipperHandler::guardConnection($event->connection));
+
         if ($this->app->runningInConsole()) {
             $this->publishes([
                 __DIR__ . '/../config/log-shipper.php' => config_path('log-shipper.php'),

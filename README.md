@@ -121,9 +121,9 @@ Log::error('Something went wrong', ['order_id' => 123]);
 | `retries` | Number of attempts before failing | `3` |
 | `backoff` | Wait time between retries (seconds) | `[2, 5, 10]` |
 | `circuit_breaker` | Circuit breaker configuration | `enabled` |
-| `fallback_channel` | Local channel to use if shipping fails | `null` |
+| `fallback_channel` | Local channel for logs that cannot be shipped; `null` = the package's own daily file, `false` = off | `null` |
 | `ip_obfuscation` | IP address obfuscation settings | `disabled` |
-| `max_payload_size` | Max payload size in bytes | `1048576` |
+| `max_payload_size` | Max payload size in bytes (at most 4900000) | `1048576` |
 | `sanitize_fields` | Fields to redact from logs | See config |
 | `send_context` | Context data to include | See config |
 
@@ -137,7 +137,7 @@ When a log event is shipped, the following data is sent:
 |-------|------|-------------|
 | `level` | string | Log level (error, warning, info, debug, etc.) |
 | `message` | string | The log message |
-| `context` | array | Any context array passed to the log call. Exceptions are sent with a stack trace (max 50 frames, no call arguments, up to 3 previous exceptions); their frames are also sent as `context.trace` for the log server |
+| `context` | array | Any context array passed to the log call. Objects are sent as described in [Data Sanitization](#data-sanitization). Exceptions are sent with a stack trace (max 50 frames, no call arguments, up to 3 previous exceptions); their frames are also sent as `context.trace` for the log server |
 | `datetime` | string | Timestamp in UTC, `Y-m-d\TH:i:s.uP` format (ISO 8601 with offset) |
 | `channel` | string | The logging channel name |
 | `extra` | array | Additional Monolog processor data |
@@ -531,9 +531,37 @@ The package automatically redacts sensitive fields from your logs. The following
 | `x-xsrf-token` | x-xsrf-token, X-XSRF-TOKEN |
 | `private_key` | private_key, privateKey |
 
-Only array **keys** are matched, and only string keys: lists (arrays with integer keys) are traversed but their values are shipped unchanged. `['fields' => ['password', 'token']]` ships as-is — `password` is a value there, not a key. Nested arrays inside a list are still sanitized, so `['changes' => [['user' => 'alice', 'password' => 'x']]]` redacts the password.
+These names are built in and always apply, also when a published config has a shorter `sanitize_fields` list: `cookie`, `session`, `xsrf`, `csrf`, `private_key`, `signature`, `passwd`, `pwd`, `passphrase`, `passcode`, `otp`, `jwt`, `recovery_code`, `access_key`, `app_key`, `encryption_key`, `access_token`, `refresh_token`. `auth`, `pass` and `pin` only count as the whole field name. `key`, `code`, `status_code` and similar fields are not redacted.
 
-Field names match as whole words in any key style (camelCase, snake_case, kebab-case), so `apiKey`, `x-api-key` and `API_KEY` all match `api_key`, while `secretary` does not match `secret`. A sensitive key holding an array (e.g. request headers) is redacted whole. Sensitive query and fragment parameters in `request_url` and `referrer` are redacted too (`?token=[REDACTED]&page=2`).
+Array keys are matched by name. A list value is not a field name: `['fields' => ['password', 'token']]` ships as-is. Nested arrays inside a list are still sanitized, so `['changes' => [['user' => 'alice', 'password' => 'x']]]` redacts the password.
+
+Field names match as whole words in any key style (camelCase, snake_case, kebab-case), so `apiKey`, `x-api-key` and `API_KEY` all match `api_key`, while `secretary` does not match `secret`. A sensitive key holding an array (e.g. request headers) is redacted whole.
+
+### Text
+
+Every string (message, exception messages, context, extra, URLs) is checked for known patterns:
+
+- `Bearer` and `Basic` tokens, and `Authorization`, `Cookie`, `Set-Cookie` and `X-Api-Key` lines
+- `name=value`, `name: value` and `'name' => 'value'` with a sensitive name
+- sensitive query and fragment parameters of any URL (`?token=[REDACTED]&page=2`), including `signature` and `key`
+- `user:password@` in URLs and the token in password reset paths
+- JSON strings: redacted by field name, still sent as a string
+
+Random-looking strings such as hashes and UUIDs are kept. A secret in free text without a name next to it is not recognised.
+
+### Objects
+
+- **Models** are sent as their stored attributes and already loaded relations, without `$hidden`. Accessors and casts do not run.
+- **Collections, `Arrayable` and `JsonSerializable` objects** are converted to fields, then redacted by name.
+- **Request objects** are sent as method, URL and input. Headers, cookies, the raw body and files are left out.
+
+Converting runs no database queries. It stops at 20 levels and 10000 items; an object that fails to convert is sent as `[OBJECT: class]`.
+
+### Database errors
+
+Query exceptions are sent with the SQL and its `?` placeholders. The bound values are not sent, and values quoted by the database driver are masked; table, column and key names and the SQLSTATE stay. If only the text of such an error is logged, without the exception, the SQL is cut after its first words.
+
+### Own fields
 
 Add additional fields to sanitize in the config file:
 
@@ -655,7 +683,7 @@ LOG_SHIPPER_BATCH_MAX_BUFFER=10000 # Max buffered logs; oldest are dropped when 
 
 1. Logs are pushed to a Redis list (`log_shipper_buffer`) instead of dispatching a job immediately. The list is capped at `LOG_SHIPPER_BATCH_MAX_BUFFER` entries; if the scheduler falls behind, the oldest are dropped.
 2. A scheduled command (`log-shipper:ship-batch`) runs every minute.
-3. The command pops logs in batches (default: 100) and dispatches a single job per batch.
+3. The command pops logs in batches (default: 100) and dispatches a job per batch. A batch over 5 MB is split into several jobs.
 4. The job ships the batch to the log server in a single HTTP request.
 
 ## Reliability & Fault Tolerance
@@ -664,7 +692,9 @@ This package includes built-in mechanisms to ensure your application remains sta
 
 ### Retries & Backoff
 
-If the log server returns a 5xx or 429 error or is unreachable, the job will automatically retry based on your configuration. Any other 4xx fails the job at once without retries and goes to the fallback channel: 401, 403 and 404 (wrong key or endpoint) count toward the circuit breaker, 413 and 422 (payload rejected) do not.
+If the log server returns a 5xx or 429 error or is unreachable, the job will automatically retry based on your configuration. After a 429 the job waits as long as the `Retry-After` header asks, 5 minutes at most. Any other 4xx and any redirect fails the job at once without retries and goes to the fallback channel: 401, 403, 404 (wrong key or endpoint) and redirects count toward the circuit breaker, 413 and 422 (payload rejected) do not. Redirects are never followed, so set the final URL as endpoint.
+
+A single log waits at most 3 seconds for the server, a batch 20 seconds.
 
 ```php
 // config/log-shipper.php
@@ -685,21 +715,27 @@ To prevent your queue from being flooded with failing jobs during an outage, the
 ],
 ```
 
-Failed HTTP requests, an unreachable queue and a failing batch buffer all count as failures. When the circuit is open, logs are written to the fallback channel instead of being shipped, to protect your application's performance. Without a fallback channel they are skipped.
+Failed HTTP requests, an unreachable queue and a failing batch buffer all count as failures; a 429 does not. When the circuit is open, logs are written to the fallback channel instead of being shipped, to protect your application's performance.
 
 ## Fallback Channel
 
-If the log shipper fails to send logs (after all retries are exhausted), you can configure a fallback channel to ensure logs are not lost.
+Logs that cannot be shipped (retries exhausted, rejected by the server, circuit breaker open, queue unreachable) are written to a local file, sanitized: `storage/logs/log-shipper-fallback-YYYY-MM-DD.log`. Files are kept for 14 days. No channel has to be defined for this, and a published config with `'fallback_channel' => null` uses it too.
 
-Add the following to your `.env` file:
+To use one of your own channels instead:
 
 ```env
 LOG_SHIPPER_FALLBACK=daily
 ```
 
-When a failure occurs, the original log payload will be written to the specified channel, along with failure details in the context.
+To switch the fallback off, so that these logs are dropped:
 
-> **Important:** Do not set the fallback channel to `log_shipper` itself, as this will create an infinite loop. The package automatically prevents this scenario.
+```env
+LOG_SHIPPER_FALLBACK=false
+```
+
+When a failure occurs, the original log payload will be written to the fallback, along with failure details in the context.
+
+> **Important:** Do not set the fallback channel to `log_shipper` itself: nothing is written then. A stack that contains `log_shipper` works, the shipper skips fallback entries.
 
 ## Changelog
 

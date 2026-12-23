@@ -70,8 +70,10 @@ return [
     | Fallback Channel
     |--------------------------------------------------------------------------
     |
-    | If shipping fails, logs will be written to this local channel.
-    | Set to null to disable fallback logging.
+    | Logs that cannot be shipped are written to this local channel.
+    | null uses the package's own daily file, kept for 14 days:
+    | storage/logs/log-shipper-fallback-YYYY-MM-DD.log
+    | Set to false (LOG_SHIPPER_FALLBACK=false) to disable fallback logging.
     |
     */
     'fallback_channel' => env('LOG_SHIPPER_FALLBACK', null),
@@ -82,7 +84,8 @@ return [
     |--------------------------------------------------------------------------
     |
     | Bytes of JSON per log entry. Larger entries are sent with their context
-    | replaced by a truncation marker.
+    | replaced by a truncation marker. Values above 4900000 have no effect, the
+    | log server takes at most 5 MB per request.
     |
     */
     'max_payload_size' => env('LOG_SHIPPER_MAX_PAYLOAD_SIZE', 1048576),
@@ -117,7 +120,7 @@ return [
     'batch' => [
         'enabled' => env('LOG_SHIPPER_BATCH_ENABLED', false),
         'driver' => env('LOG_SHIPPER_BATCH_DRIVER', 'redis'), // 'redis' (recommended) or 'cache' (dev/low traffic only)
-        'size' => env('LOG_SHIPPER_BATCH_SIZE', 100), // Number of logs to ship at once
+        'size' => env('LOG_SHIPPER_BATCH_SIZE', 100), // Number of logs to ship at once, 1-100
         'buffer_key' => env('LOG_SHIPPER_BATCH_KEY', 'log_shipper_buffer'),
         'connection' => env('LOG_SHIPPER_BATCH_CONNECTION', 'default'), // Redis connection or Cache store
         'interval' => env('LOG_SHIPPER_BATCH_INTERVAL', 1), // Minutes between batch runs
@@ -129,8 +132,10 @@ return [
     | Fields to Sanitize
     |--------------------------------------------------------------------------
     |
-    | These field names will be replaced with [REDACTED] to protect
-    | sensitive data. Add more as needed.
+    | The values of these fields will be replaced with [REDACTED] to protect
+    | sensitive data. Add more as needed. The package adds further names in
+    | code (see "Data Sanitization" in the README), so a published list does
+    | not need them.
     |
     */
     'sanitize_fields' => [

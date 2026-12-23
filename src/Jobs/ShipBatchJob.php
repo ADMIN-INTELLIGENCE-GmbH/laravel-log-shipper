@@ -3,14 +3,11 @@
 namespace AdminIntelligence\LogShipper\Jobs;
 
 use AdminIntelligence\LogShipper\Jobs\Concerns\ShipsLogs;
-use AdminIntelligence\LogShipper\Utils\Sanitizer;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
 
 class ShipBatchJob implements ShouldQueue
 {
@@ -46,49 +43,48 @@ class ShipBatchJob implements ShouldQueue
      */
     protected int $httpTimeout = 20;
 
+    /**
+     * The log server takes at most 100 logs and 5 MB per request; the margin covers encoding differences.
+     */
+    public const MAX_LOGS = 100;
+
+    public const MAX_BYTES = 4900000;
+
     public function __construct(
         protected array $batch
     ) {}
 
+    /**
+     * Split logs, in order, into batches the log server accepts.
+     *
+     * @return array<int, array>
+     */
+    public static function split(array $logs): array
+    {
+        $batches = [];
+        $count = self::MAX_LOGS;
+        $bytes = 0;
+
+        foreach ($logs as $log) {
+            // Encoded the way the HTTP client does it, plus the comma
+            $size = strlen(json_encode($log, JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) ?: '') + 1;
+
+            if ($count >= self::MAX_LOGS || $bytes + $size > self::MAX_BYTES) {
+                $batches[] = [];
+                $count = $bytes = 0;
+            }
+
+            $batches[array_key_last($batches)][] = $log;
+            $count++;
+            $bytes += $size;
+        }
+
+        return $batches;
+    }
+
     public function handle(): void
     {
-        $endpoint = config('log-shipper.api_endpoint');
-        $apiKey = config('log-shipper.api_key');
-
-        if (empty($apiKey) || !$this->validateEndpoint($endpoint)) {
-            return;
-        }
-
-        try {
-            $response = Http::timeout($this->httpTimeout)
-                ->withHeaders([
-                    'Accept' => 'application/json',
-                    'Content-Type' => 'application/json',
-                    'X-Project-Key' => $apiKey,
-                ])
-                ->post($endpoint, $this->batch);
-
-            // A rejected request stays rejected: fail at once (failed() still runs), no retry
-            if ($response->clientError() && $response->status() !== 429) {
-                // Bad key or endpoint (401/403/404) hits every log: let the breaker trip. Payload errors (413/422) stay out.
-                if (in_array($response->status(), [401, 403, 404], true)) {
-                    $this->recordFailure($response->toException());
-                }
-
-                $this->fail($response->toException());
-
-                return;
-            }
-
-            if (!$response->successful()) {
-                $response->throw();
-            }
-
-            $this->resetCircuitBreaker();
-        } catch (\Throwable $e) {
-            $this->recordFailure($e);
-            throw $e;
-        }
+        $this->send($this->batch, $this->httpTimeout);
     }
 
     /**
@@ -96,35 +92,9 @@ class ShipBatchJob implements ShouldQueue
      */
     public function failed(?\Throwable $exception): void
     {
-        $fallbackChannel = config('log-shipper.fallback_channel');
-
-        // Prevent infinite loop if fallback channel is log_shipper
-        if (empty($fallbackChannel) || $fallbackChannel === 'log_shipper') {
-            return;
-        }
-
-        // Prevent infinite loops: Disable log shipping while writing to fallback, restore the previous value after
-        $wasEnabled = config('log-shipper.enabled');
-        config(['log-shipper.enabled' => false]);
-
-        try {
-            $sanitizeFields = config('log-shipper.sanitize_fields', []);
-
-            foreach ($this->batch as $payload) {
-                try {
-                    $payload = is_array($payload) ? $payload : [];
-                    $context = $payload['context'] ?? [];
-                    $context = is_array($context) ? $context : [];
-                    $context['log_shipper_failure'] = $exception?->getMessage() ?? 'batch failed';
-                    $context['original_payload'] = Sanitizer::sanitize($payload, $sanitizeFields);
-
-                    Log::channel($fallbackChannel)->log($payload['level'] ?? 'error', $payload['message'] ?? 'Unknown error', $context);
-                } catch (\Throwable) {
-                    // One bad entry must not cost the rest of the batch
-                }
-            }
-        } finally {
-            config(['log-shipper.enabled' => $wasEnabled]);
+        foreach ($this->batch as $payload) {
+            // One bad entry must not cost the rest of the batch
+            (new ShipLogJob(is_array($payload) ? $payload : []))->failed($exception ?? new \RuntimeException('batch failed'));
         }
     }
 }

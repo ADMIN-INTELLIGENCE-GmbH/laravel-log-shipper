@@ -7,6 +7,7 @@ namespace AdminIntelligence\LogShipper\Tests\Unit;
 use AdminIntelligence\LogShipper\Jobs\ShipBatchJob;
 use AdminIntelligence\LogShipper\Jobs\ShipLogJob;
 use AdminIntelligence\LogShipper\Tests\TestCase;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -63,7 +64,7 @@ class ShipLogJobResponseTest extends TestCase
 
     #[Test]
     #[DataProvider('jobs')]
-    public function rate_limit_is_retried_and_counted(callable $make)
+    public function rate_limit_is_retried_and_not_counted(callable $make)
     {
         Http::fake(['*' => Http::response('Too Many Requests', 429)]);
 
@@ -76,7 +77,45 @@ class ShipLogJobResponseTest extends TestCase
         }
 
         $job->assertNotFailed();
-        $this->assertSame(1, Cache::get('log_shipper_failures'));
+        $this->assertFalse(Cache::has('log_shipper_failures'));
+    }
+
+    #[Test]
+    #[DataProvider('jobs')]
+    public function rate_limit_waits_as_long_as_the_server_asks(callable $make)
+    {
+        foreach (['7' => 7, '86400' => 300, gmdate('D, d M Y H:i:s \G\M\T', time() + 60) => 60] as $header => $delay) {
+            Http::swap(new Factory);
+            Http::fake(['*' => Http::response('', 429, ['Retry-After' => (string) $header])]);
+
+            $job = $make()->withFakeQueueInteractions();
+            $job->handle();
+
+            $job->assertReleased();
+            $this->assertEqualsWithDelta($delay, $job->job->releaseDelay, 2);
+            $this->assertFalse(Cache::has('log_shipper_failures'));
+        }
+    }
+
+    #[Test]
+    #[DataProvider('jobs')]
+    public function rate_limit_with_a_bad_header_or_on_the_last_attempt_is_thrown(callable $make)
+    {
+        foreach ([['soon', 1], ['0', 1], ['7', 3]] as [$header, $attempts]) {
+            Http::swap(new Factory);
+            Http::fake(['*' => Http::response('', 429, ['Retry-After' => $header])]);
+
+            $job = $make()->withFakeQueueInteractions();
+            $job->job->attempts = $attempts;
+
+            try {
+                $job->handle();
+                $this->fail('Expected RequestException');
+            } catch (RequestException) {
+            }
+
+            $job->assertNotReleased();
+        }
     }
 
     #[Test]

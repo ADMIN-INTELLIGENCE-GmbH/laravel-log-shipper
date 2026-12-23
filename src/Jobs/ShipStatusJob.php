@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AdminIntelligence\LogShipper\Jobs;
 
 use AdminIntelligence\LogShipper\Jobs\Concerns\ShipsLogs;
+use AdminIntelligence\LogShipper\Logging\LogShipperHandler;
 use AdminIntelligence\LogShipper\Status\CommandRunner;
 use AdminIntelligence\LogShipper\Status\HostInfoCollector;
 use AdminIntelligence\LogShipper\Status\OsInfoCollector;
@@ -676,6 +677,7 @@ class ShipStatusJob implements ShouldQueue
 
         try {
             $response = Http::timeout(10)
+                ->withoutRedirecting()
                 ->withHeaders([
                     'Accept' => 'application/json',
                     'Content-Type' => 'application/json',
@@ -683,7 +685,7 @@ class ShipStatusJob implements ShouldQueue
                 ])
                 ->post($endpoint, $payload);
 
-            if ($response->failed()) {
+            if (!$response->successful()) {
                 $this->reportShipFailure($endpoint, 'HTTP ' . $response->status());
             }
         } catch (Throwable $e) {
@@ -709,11 +711,11 @@ class ShipStatusJob implements ShouldQueue
     protected function reportShipFailure(string $endpoint, string $reason): void
     {
         try {
-            // log_shipper_failure keeps the handler from shipping this line (no loop)
-            Log::warning('[Log Shipper] Status push failed: ' . $reason, [
+            // Not shipped: the log server is the thing that fails (no loop)
+            LogShipperHandler::withoutShipping(fn () => Log::warning('[Log Shipper] Status push failed: ' . $reason, [
                 'endpoint' => $endpoint,
                 'log_shipper_failure' => $reason,
-            ]);
+            ]));
         } catch (Throwable) {
             // Logging must never break the status job
         }
