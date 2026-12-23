@@ -219,15 +219,21 @@ class SecretRedactionTest extends TestCase
     public function call_arguments_in_dumped_traces_are_dropped(): void
     {
         $before = ini_set('zend.exception_ignore_args', '0');
+        // php.ini-production shows every argument as '...'
+        $lengthBefore = ini_set('zend.exception_string_param_max_len', '15');
 
         try {
             $e = (fn (string $email, string $password) => new RuntimeException('boom'))('SECRET-1', 'SECRET-2');
         } finally {
             ini_set('zend.exception_ignore_args', $before);
         }
-        $this->assertStringContainsString('SECRET', $e->getTraceAsString());
+        // The length applies when the trace is written as text
+        $trace = $e->getTraceAsString();
+        $text = (string) $e;
+        ini_set('zend.exception_string_param_max_len', $lengthBefore);
+        $this->assertStringContainsString('SECRET', $trace);
 
-        $payload = $this->ship((string) $e, ['trace' => $e->getTraceAsString()]);
+        $payload = $this->ship($text, ['trace' => $trace]);
 
         $this->assertNoSecret($payload);
         $this->assertStringContainsString('SecretRedactionTest.php(', $payload['context']['trace']);
