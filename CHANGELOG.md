@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-23
+
 ### Fixed
 - **Composer checks reported null under supervisor**: queue workers started by supervisor often have no `HOME`, and composer then exits with "The HOME or COMPOSER_HOME environment variable must be set", so `composer_outdated` and `composer_audit` were always `null`. When neither variable is set, the composer calls now get `COMPOSER_HOME=storage/framework/cache/composer`.
 - **Status push reached a 404 on the default endpoint**: without `LOG_SHIPPER_STATUS_ENDPOINT`, the status URL was derived as `<api_endpoint>/status`, i.e. `/api/ingest/status`, which the log server does not serve (status lives at `/api/stats`). The response was never checked, so the push failed silently on every install that relied on the default. An endpoint ending in `/ingest` now maps to `/stats`; any other endpoint keeps the old `/status` suffix.
